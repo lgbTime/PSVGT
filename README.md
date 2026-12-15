@@ -15,7 +15,7 @@ PSVGT also provides integrated modules for:
 - **InDel primer design**
 - **SV functional annotation**
 
-Short-read samples are assembled into contigs before SV detection, while haplotype assemblies and long-read data can be directly used for SV detection and genotyping.
+Short-read samples are assembled into contigs before SV detection, while haplotype assemblies and long-read data can be directly used for SV detection and genotyping. Pre-mapped short-read BAMs can also be used directly for de novo deletion signal calling with `--sr-del-signal` (see [below](#short-read-bam-del-signal-calling)).
 
 ---
 
@@ -26,29 +26,120 @@ Short-read samples are assembled into contigs before SV detection, while haploty
 - megahit
 - minimap2
 - samtools
+- bwa (only when using `-b yes` for breakpoint-based short-read genotyping)
 - Python ≥ 3.11
+- Python packages: `pysam`, `pandas`, `tqdm`, `intervaltree`, `primer3-py`, plus `numpy` and `scipy` for the short-read DEL signal module
+- Optional, only when using `--sr-del-signal` and the bundled `scan_del` binary cannot run on your machine: `g++` (C++17) and htslib development files (see [Short-read BAM DEL signal calling](#short-read-bam-del-signal-calling))
 
 ### Install
 
 ```bash
 git clone https://github.com/lgbTime/PSVGT.git
-pip install primer3-py pandas tqdm pysam intervaltree
+cd PSVGT
+pip install primer3-py pandas tqdm pysam intervaltree numpy scipy
 ```
+
+> All commands below assume the repository was cloned as `PSVGT/`. Adjust the path if you cloned it under a different folder name (for example `PSVGT1.0/`).
 
 ---
 
 ## 🔨 General Usage
 
 ```bash
-usage: PSVGT1.0.py [-h] [-o OUTDIR] [-sr SRDIR] [-hifi HIFIDIR] [-ont ONTDIR]
-                   [-pb PBDIR] [-cr CRDIR] [-diploid DIPLOID] [-polyploid POLYPLOID]
-                   [-r REFGENOME] [--num_hap NUM_HAP] 
-                   [-msv MSV_MODE]
+python PSVGT/PSVGT1.0.py -h
+
+usage: PSVGT1.0.py [-h] [-o OUTDIR] [-sr SRDIR]
+                   [--sr-del-signal SR_DEL_SIGNAL]
+                   [--sr-del-signal-mode {precision,recall}] [-hifi HIFIDIR]
+                   [-ont ONTDIR] [-pb PBDIR] [-cr CRDIR]
+                   [-fix_window FIX_WINDOW] [-win WINDOW] [-diploid DIPLOID]
+                   [-polyploid POLYPLOID] [-w MAX_WORKERS] [-t THREADS]
+                   [-minimapCPU MINIMAPCPU] -r REFGENOME [-g GFF] [-m MIN]
+                   [-M MAX] [-e POPCAPS] [-p POPINDEL] [-b BREAKER] [-maq MAQ]
+                   [-csv CSV] [-nreads NREADS] [--num_hap NUM_HAP]
+                   [-msv MSV_MODE] [-lr_homo_rate LR_HOMO_RATE]
+                   [-lr_ref_rate LR_REF_RATE] [-sr_homo_rate SR_HOMO_RATE]
+                   [-sr_ref_rate SR_REF_RATE] [-span SPAN]
 ```
 
 
 
 > **Note:** `-r / --refGenome` is required.
+
+### Short-read BAM DEL signal calling
+
+`--sr-del-signal` performs de novo deletion calling directly from already-mapped
+short-read BAM files. This is different from `-sr / --srdir`, which takes
+paired-end FASTQ files and assembles them into contigs before SV detection.
+
+```bash
+python PSVGT/PSVGT1.0.py \
+    --sr-del-signal sample.sorted.bam \
+    --sr-del-signal-mode precision \
+    -r reference.fa \
+    -o sr_signal_out
+```
+
+**Input requirements**
+
+- `--sr-del-signal` accepts a single coordinate-sorted `.bam` or a directory of `.bam` files (one BAM per sample).
+- Every BAM must have a `.bai` index (`<sample>.bam.bai` or `<sample>.bai`); the run stops early with an error if an index is missing.
+- The reference FASTA must have an `.fai` index.
+
+**Dependencies**
+
+- Python packages `pysam`, `numpy` and `scipy` are required for this mode.
+- The BAM scanner source is `PSVGT/PSV_Signal/sr_del_signal/scanner.cpp`. A prebuilt x86-64 Linux executable linked against htslib is bundled at `PSVGT/PSV_Signal/sr_del_signal/_bin/scan_del` and used as-is when present.
+- On other platforms or if that binary fails to start (for example missing `libhts.so`), remove it, or point `DELSIGNAL_SCANNER` to your own scanner. `build.py` will then compile `scanner.cpp` on first use, which requires `g++` (C++17) and htslib development files (`htslib/sam.h`, `-lhts`). `build.py` searches `HTSLIB_DIR`, `HTSLIB_PREFIX`, and common prefixes such as `/usr/local` and `/usr`; set `HTSLIB_DIR` to your htslib prefix (e.g. a conda environment) if it lives elsewhere.
+- You can force a specific scanner with `DELSIGNAL_SCANNER=/path/to/scan_del`.
+
+**Modes**
+
+- `precision` (default): stricter filtering of weak split-alignment evidence.
+- `recall`: retains additional low-MAPQ candidates when read-depth evidence supports them.
+
+The option activates the bundled `PSV_Signal/sr_del_signal` Python module, which
+calls deletions from CIGAR, split/SA, discordant-pair, soft-clip, and read-depth
+evidence. The older `--sr-signal` / `--sr-signal-mode` spellings and the
+`delsignal` import remain as compatibility aliases.
+
+**Output**
+
+The stage writes standard PSVGT per-chromosome signal files, which then flow
+through the normal population clustering, candidate merging and short-read
+genotyping stages (`PSVGT/PSV_Genotyper/2.Pop_srSVGT_V1.py`). `<sample>` is the
+BAM file name without `.bam`:
+
+```text
+<sample>_<chrom>.record.txt
+<sample>_<chrom>.record.txt_DEL.signal
+<sample>_<chrom>.record.txt.depth
+<sample>_<chrom>.record.txt.cov
+<sample>_<chrom>.record.txt.suppAlign
+<sample>_<chrom>.record.txt.breakpoint
+<sample>_Clustered_Record.txt
+2_tmp_<sample>_bpgenotype.txt
+2_tmp_<sample>_bpgenotype.vcf
+```
+
+**Direct Python use**
+
+The module can also be imported directly (returned coordinates are 0-based, half-open):
+
+```python
+import sys
+sys.path.insert(0, "PSVGT/PSV_Signal")
+from sr_del_signal import call_deletions
+
+result = call_deletions(
+    "sample.sorted.bam",
+    "sample_del",      # output prefix
+    recall_mode=False,
+    min_mapq=None,     # None uses the mode default
+)
+for signal in result.signals:
+    print(signal.chrom, signal.start, signal.end, signal.gt)
+```
 
 ### Polyploid SV Detection
 
@@ -70,7 +161,7 @@ Recommended long-read parameters:
 
 ##  ⏩ A quick start example of demo datasets
 ```
-python ~/bin/PSVGT1.0/PSVGT1.0.py \
+python PSVGT/PSVGT1.0.py \
 	-cr demo_yeast/cr_data/ -r demo_yeast/ref/CBS432.genome.fa -o out_demo -msv yes
 ```
 ### Main output in out_demo
@@ -106,7 +197,7 @@ chrI	150301	150302	-376	376	1/1	total_map_reads=1,maq=60	INS_rate=1.0;INS
 This is the simplest way to run PSVGT on mixed sequencing data.
 
 ```bash
-python PSVGT1.0/PSVGT1.0.py \
+python PSVGT/PSVGT1.0.py \
     -hifi test_hifi \
     -ont test_ont \
     -pb test_pb \
@@ -153,7 +244,7 @@ python PSVGT1.0/PSVGT1.0.py \
 ### 1. SV Signal Extraction
 
 ```bash
-python PSVGT1.0/PSV_Signal/0.Signal4bam_PSVGT.py \
+python PSVGT/PSV_Signal/0.Signal4bam_PSVGT.py \
     -b 0_tmp_hifi_5.gz.bam \
     -o 5X \
     -m 40 \
@@ -168,7 +259,7 @@ python PSVGT1.0/PSV_Signal/0.Signal4bam_PSVGT.py \
 ### 2. Signal Clustering and Depth Filtering
 
 ```bash
-python PSVGT1.0/PSV_Signal/0.KLOOK_Cluster_Flexible_Window_Break_Depth_Adaptive.py \
+python PSVGT/PSV_Signal/0.KLOOK_Cluster_Flexible_Window_Break_Depth_Adaptive.py \
     -f 5X_Db-Chr1.record.txt \
     -s 800 \
     -dtype hifi \
@@ -180,7 +271,7 @@ python PSVGT1.0/PSV_Signal/0.KLOOK_Cluster_Flexible_Window_Break_Depth_Adaptive.
 ### 3. Merge Chromosome-Level Signals
 
 ```bash
-python PSVGT1.0/PSV_Signal/1.ACCSV_Signal_Cluster.py \
+python PSVGT/PSV_Signal/1.ACCSV_Signal_Cluster.py \
     -preffix 5X \
     -fai Db-1_genome.fa.fai
 ```
@@ -188,7 +279,7 @@ python PSVGT1.0/PSV_Signal/1.ACCSV_Signal_Cluster.py \
 Output:
 
 ```
-5X_Cluster_Record.txt
+5X_Clustered_Record.txt
 ```
 
 ---
@@ -196,13 +287,13 @@ Output:
 ### 4. Merge Population SV Signals
 
 ```bash
-python PSVGT1.0/PSV_signal/1.PSV_signal_cluster.py -d ./ -s 40
+python PSVGT/PSV_Signal/1.PSV_signal_cluster.py -d ./ -s 40
 ```
 
 Final candidate SV file:
 
 ```
-PopSV_clustered_Record.txt
+PopSV_Candidate_Record.txt
 ```
 
 ---
@@ -210,8 +301,8 @@ PopSV_clustered_Record.txt
 ## 🧬 SV Genotyping
 
 ```bash
-python PSVGT1.0/PSV_Genotyper/2.Pop_lrSVGT_V1.py \
-    -i PopSV_clustered_Record.txt \
+python PSVGT/PSV_Genotyper/2.Pop_lrSVGT_V1.py \
+    -i PopSV_Candidate_Record.txt \
     -m 30 \
     -s 100 \
     -mapf 0_tmp_hifi_5.gz.bam \
@@ -243,17 +334,17 @@ Chr3    2000    Chr4    3030320
 **Convert SV Table to PSVGT Input Sigals**
 
 ```sh
-python PSVGT1.0/PSV_Signal/SVinfo2PSVGT_Candidate.py -i sv_table.txt -o PSV.signal.txt
+python PSVGT/PSV_Signal/SVinfo2PSVGT_Candidate.py -i sv_table.txt -o PSV.signal.txt
 
 # Genotyping your SV in the  samples of long reads or genome mapping
-python PSVGT1.0/PSV_Genotyper/2.Pop_lrSVGT_V1.py \
+python PSVGT/PSV_Genotyper/2.Pop_lrSVGT_V1.py \
     -i PSV.signal.txt \
     -m 30 -s 100 \
     -mapf 0_tmp_hifi_5.gz.bam \
     -n 5X_hifi -o output_dir
 
 # Genotyping your SV in the  samples of short reads mapping
-python PSVGT1.0/PSV_Genotyper/2.Pop_srSVGT_V1.py  \
+python PSVGT/PSV_Genotyper/2.Pop_srSVGT_V1.py  \
     -i PSV.signal.txt \
     -m 30 -s 30 \
     -mapf samplexx_illumina_short_reads.bam \
@@ -267,7 +358,7 @@ python PSVGT1.0/PSV_Genotyper/2.Pop_srSVGT_V1.py  \
 #### 🧬 Haploid Assembly
 
 ```bash
-python PSVGT1.0/PSVGT1.0.py -cr genome_bam -r ref.fa -msv yes -m 50 -o outfolder
+python PSVGT/PSVGT1.0.py -cr genome_bam -r ref.fa -msv yes -m 50 -o outfolder
 ```
 
 #### 🧬🧬 Diploid Assemblies
@@ -276,7 +367,7 @@ python PSVGT1.0/PSVGT1.0.py -cr genome_bam -r ref.fa -msv yes -m 50 -o outfolder
 cat diploid.info
 HG00171_clr_hap1.fasta.bam HG00171_clr_hap2.fasta.bam HG00171_clr
 
-python PSVGT1.0/PSVGT1.0.py -cr genome_bam -r ref.fa -msv yes -m 50 -o outfolder --diploid diploid.info
+python PSVGT/PSVGT1.0.py -cr genome_bam -r ref.fa -msv yes -m 50 -o outfolder --diploid diploid.info
 ```
 
 #### 🧬🧬🧬🧬 Tetraploid Assemblies
@@ -285,7 +376,7 @@ python PSVGT1.0/PSVGT1.0.py -cr genome_bam -r ref.fa -msv yes -m 50 -o outfolder
 cat polyploid.info
 C_hap1.bam C_hap2.bam C_hap3.bam C_hap4.bam SampleName
 
-python PSVGT1.0.py -cr genome_bam -r ref.fa -msv no -m 50 -o outfolder --polyploid polyploid.info --num_hap 4
+python PSVGT/PSVGT1.0.py -cr genome_bam -r ref.fa -msv no -m 50 -o outfolder --polyploid polyploid.info --num_hap 4
 ```
 
 ---
@@ -310,7 +401,7 @@ optional arguments:
                         Base directory for PSVGT scripts
 
 ## example run in yeast genome
-python ~/bin/PSVGT1.0/NSV_Genome/genome_nsv_calling.py -r CBS432.genome.fa  -q yeast_asm/N44 --psvgt_dir ~/bin/PSVGT1.0
+python ~/bin/PSVGT/NSV_Genome/genome_nsv_calling.py -r CBS432.genome.fa  -q yeast_asm/N44 --psvgt_dir ~/bin/PSVGT
 ```
 
 #### For long-read datasets calling nested SV such as INV host INS/DEL/DUP, DUP host DEL/INV.
@@ -319,7 +410,7 @@ python ~/bin/PSVGT1.0/NSV_Genome/genome_nsv_calling.py -r CBS432.genome.fa  -q y
 
 ```
 ## a human genomics Nested SV calling case
-for i in {1..22}; do python PSVGT1.0/PSV_signal/0.KLOOK_Cluster_Flexible_Window_Break_Depth_Adaptive_callbreak.py -dtype hifi -f 0_tmp_Nested_hifi.fastq.gz_${i}.record.txt --callbreak yes --b 0_tmp_Nested_hifi.fastq.gz.bam  --nreads 4 >log${i} &
+for i in {1..22}; do python PSVGT/PSV_Signal/0.KLOOK_Cluster_Flexible_Window_Break_Depth_Adaptive_callbreak.py -dtype hifi -f 0_tmp_Nested_hifi.fastq.gz_${i}.record.txt --callbreak yes --b 0_tmp_Nested_hifi.fastq.gz.bam  --nreads 4 >log${i} &
 done
 ```
 
@@ -331,10 +422,10 @@ done
 
 ```bash
 samtools mpileup -b bam_lst.txt -q 55 -Q 30 \
- | python PSVGT1.0/CapsPop/mpileup_stdin4popcasp.py > PopCaps_input.txt
+ | python PSVGT/CapsPop/mpileup_stdin4popcasp.py > PopCaps_input.txt
 
-python PSVGT1.0/CapsPop/pop_maf0.05_caps.py \
-    PSVGT1.0/CapsPop/common_enzyme.list \
+python PSVGT/CapsPop/pop_maf0.05_caps.py \
+    PSVGT/CapsPop/common_enzyme.list \
     reference.fa \
     PopCaps_input.txt \
     Out_PopCaps_maf0.05.txt \
@@ -346,7 +437,7 @@ python PSVGT1.0/CapsPop/pop_maf0.05_caps.py \
 ### SV Functional Annotation
 
 ```bash
-python SVInDel_Anno/SV_Features_Annotation.py \
+python PSVGT/PSV_Anno/SV_Features_Annotation.py \
     -g test.gff3 \
     -s PSVGT_all.vcf2.SVInDel \
     -m ID \
@@ -366,7 +457,7 @@ S42	Stem
 S41	Stem
 S40	Stem
 
-python PSV_anno/PSV_Annotation.py -a Lsat_Salinas_v11.gtf -v all_variants.uniq.refined.merged.fil50bp_maf0.05.vcf -g lettuce_240_group.info -o group_SV_anno_percent
+python PSVGT/PSV_Anno/PSV_Annotation_V2.py -a Lsat_Salinas_v11.gtf -v all_variants.uniq.refined.merged.fil50bp_maf0.05.vcf -g lettuce_240_group.info -o group_SV_anno_percent
 
 ```
 
@@ -382,7 +473,7 @@ python PSV_anno/PSV_Annotation.py -a Lsat_Salinas_v11.gtf -v all_variants.uniq.r
 ##### Version 1
 
 ```bash
-python vcf2primer_v1.py -h
+python PSVGT/SVInDel_Primer/vcf2primer_v1.py -h
 
 usage: MAF InDel Marker Analysis For PSVGT InDel VCF [-h] [--min MIN] [--max MAX] [--frank FRANK] [--maf MAF] vcf_file ref
 positional arguments:
@@ -397,7 +488,7 @@ options:
   --maf MAF      the minor allele frequency setting for the InDel Primer (default: 0.01)
 
 ## example run v1
-python vcf2primer_v1.py PSVGT_all.vcf2.SVInDel ref_Col-0-CEN/Col-CEN_v1.2_Chr.fasta | head -n 3         
+python PSVGT/SVInDel_Primer/vcf2primer_v1.py PSVGT_all.vcf2.SVInDel ref_Col-0-CEN/Col-CEN_v1.2_Chr.fasta | head -n 3         
 #CHROM	POS	ID	REF	ALT	2_tmp_Db-1.fa_genotype.txt	MAF	Seqid	Seq.	Forward primers	Reverse primers	MiniPCR Product Primer	Ref PCR size	Query PCR size
 Chr1	10038075	Chr1:10038075-10038076_106	N	<INS>	1/1	1.0	Chr1:10037775-10038376	AGCT**	Forward primers: {'TACCATTCTTCTGTGCACCGG_start_at_9', 'TCTTCTGTGCACCGGAAATCT_start_at_15'}	Reverse primers: {'TAATCGAAAGGTGACGCGACG_star_at_544', 'TTAATCGAAAGGTGACGCGAC_star_at_545', 'CGGAGAACAAACGACGGTGAA_star_at_525'}	MiniPCR_Pair_Primer:('TCTTCTGTGCACCGGAAATCT_start_at_15', 'CGGAGAACAAACGACGGTGAA_star_at_525')  510 616
 Chr1	10042709	Chr1:10042709-10043267_559	N	<DEL>	1/1	1.0	Chr1:10042409-10043567	AGCT***	Forward primers: {'GTCCCCACGTCTTGTTGAGAT_start_at_60', 'ATTGGTGAGCATGTTGAACGC_start_at_79'}	Reverse primers: {'CTCCGCTCAAACCGTCAATTG_star_at_1006', 'CCGCTCAAACCGTCAATTGTT_star_at_1004', 'GAAAGATCTTCCCACCTCCGC_star_at_1021'}	MiniPCR_Pair_Primer:('ATTGGTGAGCATGTTGAACGC_start_at_79', 'CCGCTCAAACCGTCAATTGTT_star_at_1004') 925 366
@@ -406,7 +497,7 @@ Chr1	10042709	Chr1:10042709-10043267_559	N	<DEL>	1/1	1.0	Chr1:10042409-10043567	
 ##### Version 2
 
 ```
-python vcf2primer_v2.py -h
+python PSVGT/SVInDel_Primer/vcf2primer_v2.py -h
 usage: vcf2primer_v2.py [-h] [--min MIN] [--max MAX] [--frank FRANK] [--maf MAF] [--min_product MIN_PRODUCT] [--max_product MAX_PRODUCT] [--min_size_diff MIN_SIZE_DIFF]
                         [--single_sample] [--best_only]
                         vcf_file ref
@@ -432,7 +523,7 @@ options:
   --best_only           Output only the best primer pair (no verbose list) (default: False)
 
 ## example run 
-python vcf2primer_v2.py out_cr/PSVGT_all.vcf2.SVInDel Col-CEN_v1.2_Chr.fasta  --min 50 --max 600 --min_product 100 --max_product 1000 --min_size_diff 30 --frank 300 --best_only 
+python PSVGT/SVInDel_Primer/vcf2primer_v2.py out_cr/PSVGT_all.vcf2.SVInDel Col-CEN_v1.2_Chr.fasta  --min 50 --max 600 --min_product 100 --max_product 1000 --min_size_diff 30 --frank 300 --best_only 
 
 ############################ out example #######################
 ----------------------------------------------------------

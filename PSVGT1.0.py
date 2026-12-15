@@ -4,6 +4,7 @@ import subprocess
 import re
 import sys
 import shutil
+import shlex
 import multiprocessing
 import concurrent
 from functools import partial
@@ -128,6 +129,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="This is SVGT in population working flow", formatter_class= argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("-o", "--outdir", default="PopSVGT_out",help="output dir of population mode")
     parser.add_argument("-sr", "--srdir", help="a directory contain pair end short reads data only")
+    parser.add_argument("--sr-del-signal", "--sr-signal", dest="sr_del_signal",
+                        help="short-read BAM file or directory of BAMs; activates de novo DEL signal calling")
+    parser.add_argument("--sr-del-signal-mode", "--sr-signal-mode", dest="sr_del_signal_mode",
+                        choices=["precision", "recall"], default="precision",
+                        help="precision filters weak SA evidence more strictly; recall retains more low-MAPQ candidates")
     parser.add_argument("-hifi", "--hifidir", help="a directory contain hifi reads file or indexed bam files of hifi")
     parser.add_argument("-ont", "--ontdir", help="a directory contain nanopore ont reads file or indexed bam files of ont")
     parser.add_argument("-pb", "--pbdir", help="a directory contain PacBio CLR genomic reads files or indexed bam files of pb")
@@ -190,7 +196,8 @@ if __name__ == "__main__":
         for i in range(len(bwa_bams)-1,-1,-1):
             if os.path.isfile(bwa_bams[i]):
                 del map_sort_cmds[i]
-        if args.breaker=="yes":
+        if args.breaker=="yes" and map_sort_cmds:
+            # Index only when new BWA mapping commands actually need to run.
             bwa_index_suffix = ["ann", "pac", "amb", "bwt", "sa"]
             should_index = 0
             for suffix in bwa_index_suffix:
@@ -198,9 +205,7 @@ if __name__ == "__main__":
                     should_index += 1
             if should_index !=0:
                 run_command(f"bwa index {args.refGenome}")
-            run_cmds = asm_cmds + map_sort_cmds
-        else:
-            run_cmds = asm_cmds
+        run_cmds = asm_cmds + (map_sort_cmds if args.breaker == "yes" else [])
         if len(run_cmds) >0:
             print(f"*************** running minimap and bwa cmd are {run_cmds} *******************")
             for cmd in run_cmds:
@@ -441,7 +446,64 @@ if __name__ == "__main__":
                     except Exception as e:
                         print(f"Failed processing {basename(bam_file)}: {str(e)}")
 
+    def process_single_sr_signal(bam, args, PSVGT, fai):
+        """Run DELShort and emit PSVGT-compatible clustered DEL signals."""
+        base_prefix = basename(bam).replace(".bam", "")
+        done_name = f"{args.outdir}/{base_prefix}_Clustered_Record.txt"
+        if os.path.exists(done_name):
+            print(f"Skipping processed SR-signal BAM: {basename(bam)}")
+            return
+        signal_cmd = [
+            sys.executable, f"{PSVGT}/PSV_Signal/0.SRDelSignal4bam_PSVGT.py",
+            "-b", bam, "-o", args.outdir, "-fai", f"{args.refGenome}.fai",
+            "-m", str(args.min), "-M", str(args.max), "-maq", str(min(args.maq, 20)),
+        ]
+        if args.sr_del_signal_mode == "recall":
+            signal_cmd.append("--recall-mode")
+        subprocess.run(signal_cmd, check=True)
+        # DELShort already clusters breakpoints. Feed its standard 11-column
+        # signal directly to ACCSV instead of assembly-oriented KLOOK clustering.
+        acc_cmd = [
+            sys.executable, f"{PSVGT}/PSV_Signal/1.ACCSV_Signal_Cluster.py",
+            "-preffix", f"{args.outdir}/{base_prefix}",
+            "-fai", f"{args.refGenome}.fai", "--nrate", "0",
+            "--minimaq", "0" if args.sr_del_signal_mode == "recall" else "10",
+            "-M", str(args.max),
+        ]
+        subprocess.run(acc_cmd, check=True)
+
+    def add_commands4sr_signal(files):
+        if not files:
+            return
+        with ThreadPoolExecutor(max_workers=min(len(files), args.max_workers)) as executor:
+            task_func = partial(process_single_sr_signal, args=args, PSVGT=PSVGT, fai=fai)
+            futures = {executor.submit(task_func, bam): bam for bam in files}
+            for future in concurrent.futures.as_completed(futures):
+                bam_file = futures[future]
+                try:
+                    future.result()
+                    print(f"Success: {basename(bam_file)}")
+                except Exception as e:
+                    print(f"Failed processing SR-signal BAM {basename(bam_file)}: {str(e)}")
+
     already_maps = []
+    sr_signal_bams = []
+    if args.sr_del_signal:
+        sr_path = os.path.abspath(args.sr_del_signal)
+        if os.path.isfile(sr_path):
+            if not sr_path.endswith(".bam"):
+                raise ValueError("--sr-del-signal must be a .bam file or a directory containing .bam files")
+            sr_signal_bams = [sr_path]
+        elif os.path.isdir(sr_path):
+            sr_signal_bams = file_capture(sr_path, ".bam")
+            if not sr_signal_bams:
+                raise ValueError(f"No .bam files found in --sr-del-signal directory: {sr_path}")
+        else:
+            raise FileNotFoundError(f"--sr-del-signal path does not exist: {sr_path}")
+        for bam in sr_signal_bams:
+            if not (os.path.isfile(bam + ".bai") or os.path.isfile(bam.replace(".bam", ".bai"))):
+                raise FileNotFoundError(f"SR-signal BAM index is required: {bam}.bai")
+        add_commands4sr_signal(sr_signal_bams)
     if args.srdir:
         add_commands4fq(contigs, "sr") #### the short reads assembly reads use hifi mode to mapping ####
     if args.hifidir:
@@ -473,9 +535,33 @@ if __name__ == "__main__":
 
     ## step1 no-redundant population SV records and clustering the signal by breakpoints shift ##
     run_command(f"python {PSVGT}/PSV_Signal/1.PSV_signal_cluster.py -d {args.outdir} -s 50")
-    
+
+    ## SR-signal BAMs use the short-read genotyper, not the long-read genotyper.
+    if sr_signal_bams:
+        sr_gt_cmds = []
+        for bam in sr_signal_bams:
+            sample_id = basename(bam).replace(".bam", "")
+            bpgt = f"{args.outdir}/2_tmp_{sample_id}_bpgenotype.txt"
+            bpvcf = bpgt.replace(".txt", ".vcf")
+            gt_cmd = [
+                sys.executable, f"{PSVGT}/PSV_Genotyper/2.Pop_srSVGT_V1.py",
+                "-i", f"{args.outdir}/PopSV_Candidate_Record.txt", "-mapf", bam,
+                "-maq", str(min(args.maq, 20)), "-span", str(args.span), "-s", "50",
+                "-n", sample_id, "-o", args.outdir,
+                "-homo_rate", str(args.sr_homo_rate), "-ref_rate", str(args.sr_ref_rate),
+                "-srcpu", str(args.threads),
+            ]
+            vcf_cmd = [
+                sys.executable, f"{PSVGT}/PSV_Genotyper/SVGT_tab2vcf.py",
+                bpgt, bpvcf, f"{args.refGenome}.fai",
+            ]
+            sr_gt_cmds.append(shlex.join(gt_cmd) + " && " + shlex.join(vcf_cmd))
+        with open("gt_sv_by_sr_del_signal_log.txt", "w") as sr_signal_log:
+            threading_cmd(sr_gt_cmds, sr_signal_log,
+                          worker=min(len(sr_gt_cmds), args.max_workers))
+
     ## step2 genotypiing by long seq mapping map ##
-    mapinfo_files = file_capture(f"./{args.outdir}", ".bam") + already_maps
+    mapinfo_files = file_capture(args.outdir, ".bam") + already_maps
     mapinfo_files.sort()
     gt_cmds = []
     #### not repeat the genotyping #####
@@ -554,14 +640,18 @@ if __name__ == "__main__":
     if args.breaker == "yes":
         breaker_gt_cmds = []
         bams = file_capture(f"00_bwa_mem_out", ".bam")
+        sr_signal_paths = {os.path.abspath(bam) for bam in sr_signal_bams}
         for bam in bams:
+            if os.path.abspath(bam) in sr_signal_paths:
+                continue  # already genotyped through the SR-DEL signal pathway
             sampleID = basename(bam)[:-4]
             bpgt_cmd =  f"python {PSVGT}/PSV_Genotyper/2.Pop_srSVGT_V1.py -i {args.outdir}/PopSV_Candidate_Record.txt -mapf {bam} -maq {args.maq} -span {args.span} -s 50 -n {sampleID} -o {args.outdir} -homo_rate {args.sr_homo_rate} -ref_rate {args.sr_ref_rate} && python {PSVGT}/PSV_Genotyper/SVGT_tab2vcf.py {args.outdir}/2_tmp_{sampleID}_bpgenotype.txt {args.outdir}/2_tmp_{sampleID}_bpgenotype.vcf {args.refGenome}.fai"
             print(bpgt_cmd)
             breaker_gt_cmds.append(bpgt_cmd)
-        with open("gt_sv_by_bwa_bam_log.txt", 'w') as sr_bpgt_log:
-            max_workers =  min(len(breaker_gt_cmds), args.max_workers)
-            sr_svgt_results = threading_cmd(breaker_gt_cmds, sr_bpgt_log, worker=max_workers)
+        if len(breaker_gt_cmds) > 0:
+            with open("gt_sv_by_bwa_bam_log.txt", 'w') as sr_bpgt_log:
+                max_workers = min(len(breaker_gt_cmds), args.max_workers)
+                sr_svgt_results = threading_cmd(breaker_gt_cmds, sr_bpgt_log, worker=max_workers)
     
     
     ###################### merging the vcf files in vcf.list #######################
